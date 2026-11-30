@@ -1,6 +1,7 @@
 .venv/
+.venv-wsl/
 __pycache__/
+*.py[cod]
 .ipynb_checkpoints/
 .DS_Store
-data/
 sources/

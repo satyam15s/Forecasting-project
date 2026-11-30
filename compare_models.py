@@ -201,6 +201,32 @@ def plot_aic(rows: list[dict]) -> None:
     plt.close(fig)
 
 
+def plot_var(rows: list[dict]) -> None:
+    """One-day 1% VaR paths through Black Monday, with realized returns."""
+    cutoff = BLACK_MONDAY.isoformat()
+    rows = [row for row in rows if row["date"] <= cutoff]
+    fig, ax = plt.subplots(figsize=FIGSIZE, layout="constrained")
+    xs_r, realized = _series_for_model(rows, MODEL_ORDER[0], "realized")
+    ax.plot(
+        xs_r,
+        realized,
+        color="#b0b8c0",
+        linewidth=0.7,
+        alpha=0.7,
+        label="Realized return",
+        zorder=1,
+    )
+    for model in MODEL_ORDER:
+        xs, ys = _series_for_model(rows, model, "var_1pct")
+        ax.plot(xs, ys, color=COLORS[model], linewidth=1.1, label=model, zorder=2)
+    _style_half_slide(ax, "One-day 1% VaR (rolling 1000-day fits)", "Return (%)")
+    ax.set_xlim(
+        right=date2num(datetime.combine(BLACK_MONDAY, datetime.min.time()))
+    )
+    fig.savefig(OUTPUT_DIR / "var_1pct.png", dpi=DPI)
+    plt.close(fig)
+
+
 def plot_exceedance(rows: list[dict]) -> None:
     fig, ax = plt.subplots(figsize=FIGSIZE, layout="constrained")
     for model in MODEL_ORDER:
@@ -304,10 +330,11 @@ def main() -> None:
     save_csv(rows, csv_path)
 
     plot_aic(rows)
+    plot_var(rows)
     plot_exceedance(rows)
     plot_pinball(rows)
     plot_extremogram(dates, returns)
-    print(f"Saved rolling CSV and four comparison figures to {OUTPUT_DIR}")
+    print(f"Saved rolling CSV and comparison figures to {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
