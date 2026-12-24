@@ -1,17 +1,20 @@
-"""Rolling-window model comparison figures (half-slide friendly)."""
+"""Rolling-window comparison of one-day 1% VaR forecasts."""
 
 from __future__ import annotations
 
+import argparse
 import csv
 import os
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import date, datetime
+from itertools import combinations
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.dates import DateFormatter, YearLocator, date2num
+from scipy import stats
 
 from download_data import BLACK_MONDAY, DATA_PATH, FRIDAY
 from models import (
@@ -275,6 +278,112 @@ def plot_pinball(rows: list[dict]) -> None:
     plt.close(fig)
 
 
+def diebold_mariano(
+    loss_a: np.ndarray, loss_b: np.ndarray, *, h: int = 1
+) -> dict[str, float]:
+    """Diebold–Mariano test on loss differential d = loss_a − loss_b.
+
+    Negative mean_diff means model A has lower average loss (better).
+    Uses Newey–West HAC with lag h−1 and the Harvey–Leybourne–Newbold
+    small-sample correction; p-value is two-sided under N(0,1).
+    """
+    d = np.asarray(loss_a, dtype=float) - np.asarray(loss_b, dtype=float)
+    d = d[np.isfinite(d)]
+    t_obs = len(d)
+    if t_obs < 2:
+        raise ValueError("Need at least two paired losses for Diebold–Mariano.")
+    mean_diff = float(np.mean(d))
+    # Bartlett kernel; for one-step-ahead forecasts lag is 0 (γ̂₀ only).
+    lag = max(0, h - 1)
+    gamma0 = float(np.dot(d, d) / t_obs)
+    avar = gamma0
+    for k in range(1, lag + 1):
+        weight = 1.0 - k / (lag + 1)
+        gamma_k = float(np.dot(d[k:], d[:-k]) / t_obs)
+        avar += 2.0 * weight * gamma_k
+    if avar <= 0:
+        raise ValueError("Non-positive HAC variance for loss differential.")
+    dm = mean_diff / np.sqrt(avar / t_obs)
+    # Harvey, Leybourne & Newbold (1997) finite-sample adjustment.
+    hln = np.sqrt((t_obs + 1 - 2 * h + h * (h - 1) / t_obs) / t_obs)
+    dm_hln = float(dm * hln)
+    p_value = float(2.0 * stats.norm.sf(abs(dm_hln)))
+    return {
+        "n": float(t_obs),
+        "mean_diff": mean_diff,
+        "dm_stat": dm_hln,
+        "p_value": p_value,
+    }
+
+
+def run_diebold_mariano(rows: list[dict], path: Path) -> list[dict]:
+    """Pairwise DM tests on pinball loss; write CSV and return rows."""
+    losses: dict[str, dict[str, float]] = {model: {} for model in MODEL_ORDER}
+    for row in rows:
+        losses[row["model"]][row["date"]] = float(row["pinball"])
+
+    results: list[dict] = []
+    for model_a, model_b in combinations(MODEL_ORDER, 2):
+        dates = sorted(set(losses[model_a]) & set(losses[model_b]))
+        loss_a = np.asarray([losses[model_a][day] for day in dates], dtype=float)
+        loss_b = np.asarray([losses[model_b][day] for day in dates], dtype=float)
+        test = diebold_mariano(loss_a, loss_b, h=1)
+        mean_a = float(np.mean(loss_a))
+        mean_b = float(np.mean(loss_b))
+        if test["mean_diff"] < 0:
+            better = model_a
+        elif test["mean_diff"] > 0:
+            better = model_b
+        else:
+            better = "tie"
+        results.append(
+            {
+                "model_a": model_a,
+                "model_b": model_b,
+                "n": int(test["n"]),
+                "mean_pinball_a": mean_a,
+                "mean_pinball_b": mean_b,
+                "mean_diff_a_minus_b": test["mean_diff"],
+                "dm_stat": test["dm_stat"],
+                "p_value": test["p_value"],
+                "better_mean": better,
+                "significant_5pct": test["p_value"] < 0.05,
+            }
+        )
+
+    fieldnames = [
+        "model_a",
+        "model_b",
+        "n",
+        "mean_pinball_a",
+        "mean_pinball_b",
+        "mean_diff_a_minus_b",
+        "dm_stat",
+        "p_value",
+        "better_mean",
+        "significant_5pct",
+    ]
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(results)
+
+    print("\nDiebold–Mariano tests (pinball loss, H0: equal accuracy)")
+    print(
+        f"{'model_a':<14} {'model_b':<14} {'Δpinball':>10} "
+        f"{'DM':>8} {'p':>8} {'better':<14} {'sig5%':>5}"
+    )
+    for row in results:
+        print(
+            f"{row['model_a']:<14} {row['model_b']:<14} "
+            f"{row['mean_diff_a_minus_b']:10.5f} {row['dm_stat']:8.3f} "
+            f"{row['p_value']:8.4f} {row['better_mean']:<14} "
+            f"{'yes' if row['significant_5pct'] else 'no':>5}"
+        )
+    print(f"Saved {path}")
+    return results
+
+
 def plot_extremogram(dates: np.ndarray, returns: np.ndarray) -> None:
     friday_idx = int(np.where(dates == FRIDAY)[0][0])
     start = friday_idx - WINDOW + 1
@@ -296,10 +405,25 @@ def plot_extremogram(dates: np.ndarray, returns: np.ndarray) -> None:
         markersize=3,
         label="Data",
     )
+    rmse_rows = []
     for fit in fits:
         sim = fit["simulate"](SIM_LENGTH, rng)
         _, rho = estimate_extremogram(sim, lags=EXTREMOGRAM_LAGS, quantile=0.98)
+        rmse_rows.append(
+            {
+                "model": fit["model"],
+                "lag1": float(rho[0]),
+                "rmse": float(np.sqrt(np.mean((rho - data_rho) ** 2))),
+                "seed": 1987,
+                "sim_length": SIM_LENGTH,
+            }
+        )
         ax.plot(lags, rho, color=COLORS[fit["model"]], linewidth=1.1, label=fit["model"])
+    rmse_path = OUTPUT_DIR / "extremogram_rmse.csv"
+    with rmse_path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=["model", "lag1", "rmse", "seed", "sim_length"])
+        writer.writeheader()
+        writer.writerows(rmse_rows)
     ax.set_title("Extremogram of |returns| (q=0.98), pre-crash window", fontsize=11)
     ax.set_xlabel("Lag (days)", fontsize=9)
     ax.set_ylabel(r"$\hat{\rho}(h)$", fontsize=9)
@@ -313,12 +437,27 @@ def plot_extremogram(dates: np.ndarray, returns: np.ndarray) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dm-only",
+        action="store_true",
+        help="Run Diebold–Mariano on existing outputs/rolling_backtest.csv only.",
+    )
+    args = parser.parse_args()
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    csv_path = OUTPUT_DIR / "rolling_backtest.csv"
+    dm_path = OUTPUT_DIR / "diebold_mariano.csv"
+
+    if args.dm_only:
+        if not csv_path.exists():
+            raise SystemExit(f"Missing {csv_path}; run without --dm-only first.")
+        run_diebold_mariano(load_csv(csv_path), dm_path)
+        return
+
     if not DATA_PATH.exists():
         raise SystemExit("Run python download_data.py first.")
 
     plt.switch_backend("Agg")
-    OUTPUT_DIR.mkdir(exist_ok=True)
-
     dates, returns = load_returns()
     n_origins = len(list(range(WINDOW, len(returns), ORIGIN_STEP)))
     print(
@@ -326,7 +465,6 @@ def main() -> None:
         f"({dates[WINDOW]} → {dates[-1]}), window={WINDOW}, step={ORIGIN_STEP}."
     )
     rows = run_backtest(dates, returns)
-    csv_path = OUTPUT_DIR / "rolling_backtest.csv"
     save_csv(rows, csv_path)
 
     plot_aic(rows)
@@ -334,6 +472,7 @@ def main() -> None:
     plot_exceedance(rows)
     plot_pinball(rows)
     plot_extremogram(dates, returns)
+    run_diebold_mariano(rows, dm_path)
     print(f"Saved rolling CSV and comparison figures to {OUTPUT_DIR}")
 
 
